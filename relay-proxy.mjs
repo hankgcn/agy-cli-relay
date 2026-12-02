@@ -1,36 +1,38 @@
 // agy-cli-relay (local fork): a local proxy between agy and a relay.
 //
-// agy's own internal calls use ids and thinking levels the dianhungemini
-// relay doesn't serve: the conversation title generator and the sir_flash_lite
-// safety pre-check ask for gemini-3.1-flash-lite-preview, which the relay
-// doesn't have (404, retried), and they ask with thinkingLevel MINIMAL, which
-// every relay Gemini model refuses (400). magpie's own provider config can
-// rename a model and fix a group's level, but a gateway key scoped to models
-// bypasses the group and sends MINIMAL through; keeping agy on a group also
-// means routing every agy request through the gateway, a key, and its own
-// copy of the model ids. The fork rewrites the two calls on the wire instead.
+// agy's own internal calls (the conversation title generator and the
+// sir_flash_lite safety pre-check) ask for gemini-3.1-flash-lite-preview.
+// When the relay lists that model, those calls pass through exactly as agy
+// sent them, model and thinking level included. When it doesn't (the
+// dianhungemini relay has no lite model), the proxy rewrites them to
+// gemini-3.8-flash at level low, which the relay serves whatever agy asked
+// (gemini-3.8-flash refuses MINIMAL; its lowest level is low). The relay's
+// model list is read once per relay and remembered.
 //
 // agy is started with GOOGLE_GEMINI_BASE_URL pointing here, addressed by the
 // relay's slug; the proxy forwards to the relay unchanged except for the
-// calls named in REWRITES. The main conversation's model and level pass
-// through untouched.
+// lite calls when the relay doesn't list the lite model. The main
+// conversation's model and level always pass through untouched.
 
 import http from "node:http"
 import https from "node:https"
 import { createHash } from "node:crypto"
 
-// The model id agy asks for, and what is sent in its place: the relay's
-// nearest model, and the level that model accepts whatever agy asked
-// (gemini-3.8-flash refuses MINIMAL; its lowest level is low).
-const REWRITES = new Map([
-  ["gemini-3.1-flash-lite-preview", { model: "gemini-3.8-flash", thinkingLevel: "low" }],
-])
+const LITE_MODEL = "gemini-3.1-flash-lite-preview"
+// What the two lite calls are sent as when the relay doesn't list the lite
+// model: the relay's nearest model, and the level that model accepts
+// whatever agy asked (gemini-3.8-flash refuses MINIMAL; its lowest is low).
+const LITE_REWRITE = { model: "gemini-3.8-flash", thinkingLevel: "low" }
+const MODELS_TIMEOUT_MS = 5_000
 
 const HOP_BY_HOP = /^(?:connection|keep-alive|proxy-authenticate|proxy-authorization|te|trailer|transfer-encoding|upgrade)$/i
 const MAX_BUFFERED_BODY = 64 * 1024 * 1024
 
 // Relay slug -> its { key, base }, one map for the proxy's life.
 const targets = new Map()
+// Relay slug -> whether its model list has LITE_MODEL (true/false), or the
+// pending probe's promise while that is being read.
+const liteSupport = new Map()
 let listening = null
 
 function slugOf(relay) {
@@ -57,14 +59,12 @@ function refuse(res, status, message) {
 }
 
 // generationRewrite says what to change about a request path
-// (/v1beta/models/<model>:<action>?query), null when it isn't one of
-// REWRITES' generation calls.
+// (/v1beta/models/<model>:<action>?query), null when it isn't one of the
+// lite generation calls.
 function generationRewrite(pathAndQuery) {
   const match = /^(\/v1beta\/models\/)([^/:?]+)(:streamGenerateContent|:generateContent)(\?.*)?$/.exec(pathAndQuery)
-  if (!match) return null
-  const rule = REWRITES.get(match[2])
-  if (!rule) return null
-  return { prefix: match[1], model: rule.model, action: match[3], query: match[4] || "", level: rule.thinkingLevel }
+  if (!match || match[2] !== LITE_MODEL) return null
+  return { prefix: match[1], model: LITE_REWRITE.model, action: match[3], query: match[4] || "", level: LITE_REWRITE.thinkingLevel }
 }
 
 // withLevel rewrites the body's thinkingConfig to level, keeping the rest
@@ -102,6 +102,56 @@ async function readBody(stream) {
   return Buffer.concat(chunks)
 }
 
+// relayServesLite asks the relay's model list whether it has LITE_MODEL.
+// Gemini paginates the list, so every page is read; a listing that fails or
+// doesn't answer within MODELS_TIMEOUT_MS throws.
+async function relayServesLite(relay) {
+  const ctl = new AbortController()
+  const timer = setTimeout(() => ctl.abort(), MODELS_TIMEOUT_MS)
+  try {
+    let pageToken = ""
+    for (let page = 0; page < 20; page++) {
+      const url = new URL(`${relay.base}/v1beta/models`)
+      url.searchParams.set("pageSize", "1000")
+      if (pageToken) url.searchParams.set("pageToken", pageToken)
+      const res = await fetch(url, {
+        headers: { accept: "application/json", "x-goog-api-key": relay.key },
+        signal: ctl.signal,
+      })
+      if (!res.ok) throw new Error(`the model list answered HTTP ${res.status}`)
+      const json = await res.json()
+      const listed = (Array.isArray(json?.models) ? json.models : []).some((entry) => {
+        const name = typeof entry?.name === "string" ? entry.name
+          : typeof entry?.id === "string" ? entry.id : ""
+        return name.replace(/^models\//, "") === LITE_MODEL
+      })
+      if (listed) return true
+      pageToken = typeof json?.nextPageToken === "string" ? json.nextPageToken : ""
+      if (!pageToken) return false
+    }
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// liteServed is relayServesLite with the answer remembered for the proxy's
+// life. A listing that can't be read counts as "not served" (the rewrite is
+// what the proxy did before the check existed) and is remembered too: the
+// lite calls happen in every conversation, and each probe that failed would
+// delay the next one by MODELS_TIMEOUT_MS.
+function liteServed(slug, relay) {
+  const known = liteSupport.get(slug)
+  if (known === true || known === false) return Promise.resolve(known)
+  if (known) return known
+  const probe = relayServesLite(relay).catch(() => false).then((served) => {
+    liteSupport.set(slug, served)
+    return served
+  })
+  liteSupport.set(slug, probe)
+  return probe
+}
+
 async function onRequest(req, res) {
   const match = /^\/([0-9a-f]{12})(\/.*)$/.exec(req.url || "")
   const relay = match ? targets.get(match[1]) : null
@@ -120,8 +170,12 @@ async function onRequest(req, res) {
         refuse(res, 413, `agy-cli-relay proxy: ${error.message}`)
         return
       }
-      body = withLevel(body, rewrite.level)
-      rest = rewrite.prefix + rewrite.model + rewrite.action + rewrite.query
+      // A relay that lists the lite model gets the call exactly as agy sent
+      // it, model and level included; one that doesn't gets the rewrite.
+      if (!(await liteServed(match[1], relay))) {
+        body = withLevel(body, rewrite.level)
+        rest = rewrite.prefix + rewrite.model + rewrite.action + rewrite.query
+      }
     }
   }
   const target = new URL(relay.base + rest)
