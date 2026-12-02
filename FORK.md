@@ -10,4 +10,6 @@
   不读也不写 Google 登录
 - `relay-proxy.mjs` 是 agy 与中转之间的本地代理：把 agy 内部的
   `gemini-3.1-flash-lite-preview` + MINIMAL 调用改写为中转支持的模型和等级
-- 上游适配版分支与 PR 见仓库的 `upstream` 讨论 / PR 链接（待补）
+- 上游 PR：<https://github.com/magpie-community/plugins/pull/1829>
+  （分支 `hankgcn:feat/agy-cli-relay`，基于上游 main `bdd36c3`，版本 0.1.186；
+  本仓库是其功能等价的独立副本，基于 0.1.181/0.1.182）
