@@ -1,7 +1,7 @@
 # agy-cli-relay
 
 这是 [magpie-community/plugins](https://github.com/magpie-community/plugins) 中
-`packages/agy-cli` 插件（`@magpie-community/opencode-agy-cli-auth`，0.1.181/0.1.182 基线）
+`packages/agy-cli` 插件（`@magpie-community/opencode-agy-cli-auth`，0.1.186 基线）
 的本地 fork：让 agy 以 Gemini API Key 模式连接 Gemini API 中转站。
 
 - Sign in 增加「中转 API Key（BaseURL + Key）」，每个中转是 magpie 里的一个账号，
@@ -13,4 +13,4 @@
   没有才把 agy 内部的 lite 调用改写为 `gemini-3.8-flash` / `low`
 - 上游 PR：<https://github.com/magpie-community/plugins/pull/1829>
   （分支 `hankgcn:feat/agy-cli-relay`，基于上游 main `bdd36c3`，版本 0.1.186；
-  本仓库是其功能等价的独立副本，基于 0.1.181/0.1.182）
+  本仓库是其功能等价的独立副本，基于 0.1.186）
