@@ -10,7 +10,8 @@
   不读也不写 Google 登录
 - `relay-proxy.mjs` 是 agy 与中转之间的本地代理：先查中转的模型列表，
   列表里有 `gemini-3.1-flash-lite-preview` 就原样放行（模型和等级都不动）；
-  没有才把 agy 内部的 lite 调用改写为 `gemini-3.8-flash` / `low`
+  没有但有 `gemini-3.1-flash-lite` 就只把模型名改写为 `gemini-3.1-flash-lite`（保留原思考等级）；
+  两者都没有才把 agy 内部的 lite 调用改写为 `gemini-3.8-flash` / `low`
 - 上游 PR：<https://github.com/magpie-community/plugins/pull/1829>
   （分支 `hankgcn:feat/agy-cli-relay`，基于上游 main `bdd36c3`，版本 0.1.186；
   本仓库是其功能等价的独立副本，基于 0.1.199）

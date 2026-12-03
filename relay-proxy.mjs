@@ -2,27 +2,32 @@
 //
 // agy's own internal calls (the conversation title generator and the
 // sir_flash_lite safety pre-check) ask for gemini-3.1-flash-lite-preview.
-// When the relay lists that model, those calls pass through exactly as agy
-// sent them, model and thinking level included. When it doesn't (the
-// dianhungemini relay has no lite model), the proxy rewrites them to
-// gemini-3.8-flash at level low, which the relay serves whatever agy asked
-// (gemini-3.8-flash refuses MINIMAL; its lowest level is low). The relay's
-// model list is read once per relay and remembered.
+// The proxy checks the relay's model list once per relay and remembers the
+// result:
+//   1. gemini-3.1-flash-lite-preview is listed -> pass through untouched
+//      (model and thinking level kept).
+//   2. gemini-3.1-flash-lite (without -preview) is listed -> rewrite only
+//      the path model name to gemini-3.1-flash-lite, keeping the original
+//      thinking level (e.g. MINIMAL) untouched.
+//   3. Neither is listed (or the list cannot be read) -> rewrite to
+//      gemini-3.8-flash at level low (gemini-3.8-flash refuses MINIMAL; its
+//      lowest level is low).
 //
 // agy is started with GOOGLE_GEMINI_BASE_URL pointing here, addressed by the
-// relay's slug; the proxy forwards to the relay unchanged except for the
-// lite calls when the relay doesn't list the lite model. The main
-// conversation's model and level always pass through untouched.
+// relay's slug; all other requests (including the main conversation's model
+// and level) pass through untouched.
 
 import http from "node:http"
 import https from "node:https"
 import { createHash } from "node:crypto"
 
 const LITE_MODEL = "gemini-3.1-flash-lite-preview"
-// What the two lite calls are sent as when the relay doesn't list the lite
-// model: the relay's nearest model, and the level that model accepts
-// whatever agy asked (gemini-3.8-flash refuses MINIMAL; its lowest is low).
-const LITE_REWRITE = { model: "gemini-3.8-flash", thinkingLevel: "low" }
+const LITE_STABLE_MODEL = "gemini-3.1-flash-lite"
+const LITE_STABLE_REWRITE = { model: LITE_STABLE_MODEL, thinkingLevel: null }
+// Fallback when the relay lists neither LITE_MODEL nor LITE_STABLE_MODEL:
+// the relay's nearest flash model, and the level that model accepts whatever
+// agy asked (gemini-3.8-flash refuses MINIMAL; its lowest level is low).
+const LITE_FALLBACK = { model: "gemini-3.8-flash", thinkingLevel: "low" }
 const MODELS_TIMEOUT_MS = 5_000
 
 const HOP_BY_HOP = /^(?:connection|keep-alive|proxy-authenticate|proxy-authorization|te|trailer|transfer-encoding|upgrade)$/i
@@ -30,9 +35,9 @@ const MAX_BUFFERED_BODY = 64 * 1024 * 1024
 
 // Relay slug -> its { key, base }, one map for the proxy's life.
 const targets = new Map()
-// Relay slug -> whether its model list has LITE_MODEL (true/false), or the
-// pending probe's promise while that is being read.
-const liteSupport = new Map()
+// Relay slug -> resolved lite rewrite ({ model, thinkingLevel } or null for
+// passthrough), or the pending probe's promise while the listing is read.
+const liteTargets = new Map()
 let listening = null
 
 function slugOf(relay) {
@@ -58,13 +63,12 @@ function refuse(res, status, message) {
   res.end(body)
 }
 
-// generationRewrite says what to change about a request path
-// (/v1beta/models/<model>:<action>?query), null when it isn't one of the
-// lite generation calls.
-function generationRewrite(pathAndQuery) {
+// parseLiteGeneration parses a lite generation request path
+// (/v1beta/models/<model>:<action>?query), null when it isn't one.
+function parseLiteGeneration(pathAndQuery) {
   const match = /^(\/v1beta\/models\/)([^/:?]+)(:streamGenerateContent|:generateContent)(\?.*)?$/.exec(pathAndQuery)
   if (!match || match[2] !== LITE_MODEL) return null
-  return { prefix: match[1], model: LITE_REWRITE.model, action: match[3], query: match[4] || "", level: LITE_REWRITE.thinkingLevel }
+  return { prefix: match[1], action: match[3], query: match[4] || "" }
 }
 
 // withLevel rewrites the body's thinkingConfig to level, keeping the rest
@@ -102,14 +106,18 @@ async function readBody(stream) {
   return Buffer.concat(chunks)
 }
 
-// relayServesLite asks the relay's model list whether it has LITE_MODEL.
-// Gemini paginates the list, so every page is read; a listing that fails or
-// doesn't answer within MODELS_TIMEOUT_MS throws.
-async function relayServesLite(relay) {
+// probeLiteTarget reads the relay's paginated model list and decides how to
+// forward LITE_MODEL calls:
+//   - null (passthrough) if LITE_MODEL is listed
+//   - LITE_STABLE_REWRITE if only LITE_STABLE_MODEL is listed
+//   - LITE_FALLBACK if neither is listed
+// Throws if the listing fails or exceeds MODELS_TIMEOUT_MS.
+async function probeLiteTarget(relay) {
   const ctl = new AbortController()
   const timer = setTimeout(() => ctl.abort(), MODELS_TIMEOUT_MS)
   try {
     let pageToken = ""
+    let hasStable = false
     for (let page = 0; page < 20; page++) {
       const url = new URL(`${relay.base}/v1beta/models`)
       url.searchParams.set("pageSize", "1000")
@@ -120,35 +128,33 @@ async function relayServesLite(relay) {
       })
       if (!res.ok) throw new Error(`the model list answered HTTP ${res.status}`)
       const json = await res.json()
-      const listed = (Array.isArray(json?.models) ? json.models : []).some((entry) => {
+      for (const entry of (Array.isArray(json?.models) ? json.models : [])) {
         const name = typeof entry?.name === "string" ? entry.name
           : typeof entry?.id === "string" ? entry.id : ""
-        return name.replace(/^models\//, "") === LITE_MODEL
-      })
-      if (listed) return true
+        const id = name.replace(/^models\//, "")
+        if (id === LITE_MODEL) return null
+        if (id === LITE_STABLE_MODEL) hasStable = true
+      }
       pageToken = typeof json?.nextPageToken === "string" ? json.nextPageToken : ""
-      if (!pageToken) return false
+      if (!pageToken) break
     }
-    return false
+    return hasStable ? LITE_STABLE_REWRITE : LITE_FALLBACK
   } finally {
     clearTimeout(timer)
   }
 }
 
-// liteServed is relayServesLite with the answer remembered for the proxy's
-// life. A listing that can't be read counts as "not served" (the rewrite is
-// what the proxy did before the check existed) and is remembered too: the
-// lite calls happen in every conversation, and each probe that failed would
-// delay the next one by MODELS_TIMEOUT_MS.
-function liteServed(slug, relay) {
-  const known = liteSupport.get(slug)
-  if (known === true || known === false) return Promise.resolve(known)
-  if (known) return known
-  const probe = relayServesLite(relay).catch(() => false).then((served) => {
-    liteSupport.set(slug, served)
-    return served
+// liteTarget is probeLiteTarget with the answer remembered for the proxy's
+// life. A listing that can't be read falls back to LITE_FALLBACK and is
+// remembered too: lite calls happen in every conversation, and each failed
+// probe would delay the next one by MODELS_TIMEOUT_MS.
+function liteTarget(slug, relay) {
+  if (liteTargets.has(slug)) return Promise.resolve(liteTargets.get(slug))
+  const probe = probeLiteTarget(relay).catch(() => LITE_FALLBACK).then((rewrite) => {
+    liteTargets.set(slug, rewrite)
+    return rewrite
   })
-  liteSupport.set(slug, probe)
+  liteTargets.set(slug, probe)
   return probe
 }
 
@@ -162,19 +168,18 @@ async function onRequest(req, res) {
   let rest = match[2]
   let body = null
   if (req.method === "POST") {
-    const rewrite = generationRewrite(rest)
-    if (rewrite) {
+    const liteCall = parseLiteGeneration(rest)
+    if (liteCall) {
       try {
         body = await readBody(req)
       } catch (error) {
         refuse(res, 413, `agy-cli-relay proxy: ${error.message}`)
         return
       }
-      // A relay that lists the lite model gets the call exactly as agy sent
-      // it, model and level included; one that doesn't gets the rewrite.
-      if (!(await liteServed(match[1], relay))) {
-        body = withLevel(body, rewrite.level)
-        rest = rewrite.prefix + rewrite.model + rewrite.action + rewrite.query
+      const rewrite = await liteTarget(match[1], relay)
+      if (rewrite) {
+        body = withLevel(body, rewrite.thinkingLevel)
+        rest = liteCall.prefix + rewrite.model + liteCall.action + liteCall.query
       }
     }
   }
