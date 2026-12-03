@@ -2,8 +2,8 @@
 //
 // agy's own internal calls (the conversation title generator and the
 // sir_flash_lite safety pre-check) ask for gemini-3.1-flash-lite-preview.
-// The proxy checks the relay's model list once per relay and remembers the
-// result:
+// The proxy reads the relay's model list once per relay and remembers the
+// result (a fallback answer is read again after a minute):
 //   1. gemini-3.1-flash-lite-preview is listed -> pass through untouched
 //      (model and thinking level kept).
 //   2. gemini-3.1-flash-lite (without -preview) is listed -> rewrite only
@@ -35,9 +35,15 @@ const MAX_BUFFERED_BODY = 64 * 1024 * 1024
 
 // Relay slug -> its { key, base }, one map for the proxy's life.
 const targets = new Map()
-// Relay slug -> resolved lite rewrite ({ model, thinkingLevel } or null for
-// passthrough), or the pending probe's promise while the listing is read.
+// Relay slug -> { rewrite, at } once the listing is read (rewrite is
+// { model, thinkingLevel } or null for passthrough), or { promise } while
+// the read is pending.
 const liteTargets = new Map()
+// How long the fallback is kept before the model list is read again. Kept,
+// not permanent: a relay that adds the lite model later, or a listing that
+// failed once, must not keep lite calls on gemini-3.8-flash for the
+// proxy's whole life. An answer that isn't the fallback stays.
+const LITE_FALLBACK_TTL_MS = 60_000
 let listening = null
 
 function slugOf(relay) {
@@ -144,17 +150,23 @@ async function probeLiteTarget(relay) {
   }
 }
 
-// liteTarget is probeLiteTarget with the answer remembered for the proxy's
-// life. A listing that can't be read falls back to LITE_FALLBACK and is
-// remembered too: lite calls happen in every conversation, and each failed
-// probe would delay the next one by MODELS_TIMEOUT_MS.
+// liteTarget is probeLiteTarget with the answer remembered. A listing that
+// can't be read falls back to LITE_FALLBACK: lite calls happen in every
+// conversation, and a failed read shouldn't delay the next one by
+// MODELS_TIMEOUT_MS. The fallback alone expires (LITE_FALLBACK_TTL_MS), so
+// the listing is read again and a relay that serves the lite model now is
+// picked up without a restart.
 function liteTarget(slug, relay) {
-  if (liteTargets.has(slug)) return Promise.resolve(liteTargets.get(slug))
+  const known = liteTargets.get(slug)
+  if (known?.promise) return known.promise
+  if (known && (known.rewrite !== LITE_FALLBACK || Date.now() - known.at < LITE_FALLBACK_TTL_MS)) {
+    return Promise.resolve(known.rewrite)
+  }
   const probe = probeLiteTarget(relay).catch(() => LITE_FALLBACK).then((rewrite) => {
-    liteTargets.set(slug, rewrite)
+    liteTargets.set(slug, { rewrite, at: Date.now() })
     return rewrite
   })
-  liteTargets.set(slug, probe)
+  liteTargets.set(slug, { promise: probe })
   return probe
 }
 
