@@ -15,7 +15,7 @@ import { sanitizePatternFields } from "./re2-pattern.mjs"
 import { startLogin } from "./login.mjs"
 import { accountScoped, accountsDir, currentHome, currentRelay, dropHome, homeIdOfAuth, homeOf, inAccount, newHome, tokenFile } from "./account.mjs"
 import { IMPORT_FROM, importedAccounts, tokenFileText } from "./import.mjs"
-import { AGY_MANUAL, installAgy, keepAgyCurrent } from "./install.mjs"
+import { AGY_MANUAL, freshenAgy, installAgy, keepAgyCurrent, outdatedAgy, pickAgy } from "./install.mjs"
 import { documentRefusal, documentText } from "./documents.mjs"
 import { ensureGeminiArrayItems } from "./array-items.mjs"
 import { expandToolSchema } from "./tool-schema.mjs"
@@ -29,7 +29,7 @@ import { agentSummaryMode, agentSummaryRewrite, runAgentSummary } from "./agent-
 import { writeDefaultAgentFiles } from "./default-agent.mjs"
 import { spilledOutput } from "./spilled.mjs"
 import { appGatewayOn as gatewayIn, gatewayFreeDir } from "./gateway-free.mjs"
-import { agyTooOld } from "./agy-version.mjs"
+import { agyTooOld, oldAgyError } from "./agy-version.mjs"
 import {
   HOSTED_SEARCH_OPTION,
   buildHostedTool,
@@ -375,7 +375,20 @@ function configuredTimeout(name, fallback) {
     : fallback
 }
 
+// findAgy is the agy the plugin runs: the first one found (agyFound), or
+// the plugin's own copy in its place when that one is too old for the
+// plugin and the copy isn't (pickAgy, install.mjs). The agy the user named
+// in AGY_PATH is never swapped.
 function findAgy() {
+  const found = agyFound()
+  return namedAgy(found) ? found : pickAgy(found)
+}
+
+function namedAgy(file) {
+  return Boolean(file && process.env.AGY_PATH && path.resolve(file) === path.resolve(process.env.AGY_PATH))
+}
+
+function agyFound() {
   // Re-search whenever an input of the search changes (AGY_PATH, PATH/Path,
   // LOCALAPPDATA, home): a cached path from an old environment may be gone.
   const home = os.homedir()
@@ -3052,6 +3065,8 @@ class Proc {
     // Unset until recordPromptUsage or a final calibrated response teaches
     // it, including a recorded 0. Distinct from a calibrated miss.
     this.lastCacheRatio = undefined
+    // The session's latest window agy measured itself (measuredUsage)
+    this.nativeWindow = undefined
     this.omittedHistoryTokens = 0
     this.stepUsageTrusted = true
     this.configOptions = []
@@ -3160,6 +3175,7 @@ class Proc {
     this.siblingHistories = []
     this.omittedHistoryTokens = 0
     this.lastCacheRatio = undefined
+    this.nativeWindow = undefined
     this.pendingFlattenedTurn = undefined
     this.deniedPermissions = 0
     this.deniedHooks = 0
@@ -10245,7 +10261,15 @@ function responseUsage(proc, turn, step, content, result) {
   const estimate = turn.stepInputEstimates[step.estimateIndex] || step.inputEstimate
   const scale = Number.isFinite(proc.inputTokenScale) ? Math.max(0.5, Math.min(1.5, proc.inputTokenScale)) : 1
   let cacheRatio = Number.isFinite(proc.lastCacheRatio) ? Math.max(0, Math.min(1, proc.lastCacheRatio)) : 0
-  let input = Math.max(1, tokenCount(estimate * scale))
+  // agy keeps a context of its own, which can be far from the client's
+  // request: a request estimated at 1.17M against a native prompt of 108,527
+  // told the client it was full, and it compacted (plugins#1917). With a
+  // window measured in this session, a step agy hasn't measured yet is that
+  // window and what the request grew by since, never the request's size.
+  const anchor = proc.nativeWindow
+  let input = anchor?.context > 0
+    ? Math.max(1, anchor.context + tokenCount(Math.max(0, estimate - anchor.estimate) * scale))
+    : Math.max(1, tokenCount(estimate * scale))
   let write = 0
   if (final) {
     const sum = turn.stepInputEstimates.reduce((total, value) => total + value, 0)
@@ -10362,12 +10386,20 @@ async function measuredUsage(turn, step, content, result) {
       // prompt showed an empty context between two real ones (0% -> 10% ->
       // 1%, @seven_7cx on X). The window goes as read from the cache, which
       // is what asking the model again would have read.
+      //
+      // That read is the client's, not a cost: the generation's own response
+      // already booked it, and a gateway summing responses booked it again
+      // (153,330 tokens a drained tool, plugins#1917). magpie_estimated says
+      // so to a magpie that reads it (yetone/magpie#8773), which tells the
+      // client the window and books none of it. An older magpie, or any
+      // other client, reads the usage as before.
       const context = measured.context || 0
       return {
         input_tokens: 0,
         cache_read_input_tokens: context,
         cache_creation_input_tokens: 0,
         output_tokens: 0,
+        ...(context > 0 ? { magpie_estimated: anthropicCounts({ read: context }) } : {}),
       }
     }
     return null
@@ -10383,6 +10415,19 @@ async function measuredUsage(turn, step, content, result) {
   const thinking = steps.reduce((sum, item) => sum + item.thinking, 0)
   turn.stepCursor = { source: batch.source, idx: last.idx }
   turn.measured = { prompt, context: last.input + last.read + last.write }
+  // The session's latest native window, and the request estimate it went
+  // with: an estimated step later starts from it (responseUsage).
+  turn.proc.nativeWindow = {
+    context: turn.measured.context,
+    estimate: turn.stepInputEstimates[step.estimateIndex] || step.inputEstimate || 0,
+  }
+  // Earlier calls of this response each read their own prompt. The client
+  // is told the latest, how full its context is; magpie books the earlier
+  // ones too, as magpie_deferred, so each native call is booked once.
+  const earlier = steps.slice(0, -1).reduce((sum, item) => ({
+    input: sum.input + item.input, read: sum.read + item.read, write: sum.write + item.write,
+  }), { input: 0, read: 0, write: 0 })
+  const deferred = earlier.input + earlier.read + earlier.write > 0
   if (final) turn.stepUsageReconciled = true
   step.usageKind = "agy_model_call"
   step.modelCalls = steps.length
@@ -10400,6 +10445,18 @@ async function measuredUsage(turn, step, content, result) {
     cache_creation_input_tokens: last.write,
     output_tokens: output,
     ...(thinking > 0 ? { output_tokens_details: { thinking_tokens: thinking } } : {}),
+    ...(deferred ? { magpie_deferred: anthropicCounts(earlier) } : {}),
+  }
+}
+
+// A count in Anthropic's usage names, for magpie's private usage fields
+// (magpie_estimated: told, not booked; magpie_deferred: booked, not told).
+function anthropicCounts({ input = 0, read = 0, write = 0, output = 0 }) {
+  return {
+    input_tokens: tokenCount(input),
+    cache_read_input_tokens: tokenCount(read),
+    cache_creation_input_tokens: tokenCount(write),
+    output_tokens: tokenCount(output),
   }
 }
 
@@ -11151,6 +11208,14 @@ function noAgy() {
   return { type: "failed", error: `agy CLI not found. Update magpie and sign in again to have it installed, or install Antigravity CLI yourself: ${AGY_MANUAL}` }
 }
 
+// tooOldToSignIn is the failed sign-in for an agy too old for the plugin,
+// null for one it runs. magpie's sign-in updates such an agy first (auth.cli);
+// this is for one that couldn't be, and for OpenCode.
+async function tooOldToSignIn(agy) {
+  const old = await outdatedAgy(agy)
+  return old ? { type: "failed", error: oldAgyError(old.version, agy) } : null
+}
+
 // signedInAs is the sign-in's result, named by the Google account agy is
 // signed in to when its keyring (or token file) says (magpie shows the
 // account by it, not as "API key"). An account with a home of its own
@@ -11362,8 +11427,10 @@ const usageReaders = new Map()
 // The accounts of agy's own told agy holds another (by email, lower case):
 // a read once agy holds them again says the sign-in works.
 const toldNotHeld = new Set()
-// printOnly: agy -p /usage alone (usage.mjs's fetchUsage)
-function readUsageOf(home, email = "", printOnly = false) {
+// printOnly: agy -p /usage alone (usage.mjs's fetchUsage); asked: the user
+// started the read, so an access token due to be renewed is renewed by
+// agy (usage.mjs's createUsageReader, plugins#1923)
+function readUsageOf(home, email = "", printOnly = false, asked = false) {
   const key = home ?? ""
   let read = usageReaders.get(key)
   if (!read) {
@@ -11379,12 +11446,12 @@ function readUsageOf(home, email = "", printOnly = false) {
       // out of reach, or agy's sign-in can't say whose it is (#1599): read
       // with the sign-in kept for it, when there is one
       const kept = stored?.state === "unreachable" || ownerUnknown(stored) ? keptFor(email) : null
-      if (kept) return readUsageOf(kept, "", printOnly)
+      if (kept) return readUsageOf(kept, "", printOnly, asked)
       if (ownerUnknown(stored) && anotherOwn(email)) return { windows: [], error: unknownOwnerError(email), signIn: "expired" }
       if (heldByAnother(stored, email)) {
         // kept while agy held it: read with its own sign-in
         const kept = keptFor(email)
-        const result = kept ? await readUsageOf(kept, "", printOnly) : null
+        const result = kept ? await readUsageOf(kept, "", printOnly, asked) : null
         if (result && result.signIn !== "expired") {
           return toldNotHeld.delete(email.toLowerCase()) && result.signIn === "kept" ? { ...result, signIn: "renewed" } : result
         }
@@ -11397,7 +11464,7 @@ function readUsageOf(home, email = "", printOnly = false) {
     // windows map its own models even when usage runs before models().
     const agy = findAgy()
     if (agy) useAgyPath(agy)
-    const result = await read({ printOnly })
+    const result = await read({ printOnly, asked })
     if (email && !result.error && toldNotHeld.delete(email.toLowerCase()) && result.signIn === "kept") {
       return { ...result, signIn: "renewed" }
     }
@@ -11458,17 +11525,31 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
       cli: {
         name: "Antigravity CLI",
         manual: AGY_MANUAL,
-        installed: async () => findAgy() !== null,
+        // an agy too old for the plugin counts as not installed: the
+        // sign-in brings it up first (freshenAgy), rather than failing in
+        // `agy acp --login` with agy's own complaint (wangmaoning on X)
+        installed: async () => {
+          const agy = findAgy()
+          return agy !== null && !(await outdatedAgy(agy))
+        },
         install: async ({ signal } = {}) => {
-          if (findAgy()) return
-          await installAgy({ signal })
+          const found = findAgy()
+          if (found) {
+            await freshenAgy(found, { signal, copy: !namedAgy(found) })
+          } else {
+            await installAgy({ signal })
+          }
           if (!findAgy()) throw new Error("agy was installed, but the plugin can't run it")
         },
       },
       // Magpie's usage hook; OpenCode ignores this extension. agy owns auth.
       // printOnly (magpie's reading the user asked for): agy -p /usage
-      // alone, never agy acp or agy's TUI in its place
-      usage: async (getAuth, _provider, { printOnly = false } = {}) => {
+      // alone, never agy acp or agy's TUI in its place. asked: the user
+      // started it (a refresh they pressed or ran), not magpie by itself
+      // (Switch automatically); only then does agy renew a sign-in due to
+      // be renewed for it (plugins#1923). A magpie that doesn't say is
+      // taken as not asked.
+      usage: async (getAuth, _provider, { printOnly = false, asked = false } = {}) => {
         // agy-cli-relay: a relay has no agy subscription to read; no windows
         // says just that, without the error agy's Google usage read gives.
         const auth = typeof getAuth === "function" ? await getAuth() : getAuth
@@ -11479,7 +11560,7 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
         // saved without its email, beside another account of agy's own:
         // whose agy's sign-in is can't be told for it (#1599)
         if (given && !home && !email && anotherOwn("")) return { windows: [], error: unknownOwnerError(""), signIn: "expired" }
-        return readUsageOf(home, email, printOnly === true)
+        return readUsageOf(home, email, printOnly === true, asked === true)
       },
       // magpie's "Import accounts from a file…" (OpenCode ignores it): the
       // retired Antigravity plugin's sign-ins, which magpie's Move hands over
@@ -11539,6 +11620,8 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
           authorize: async () => {
             const agy = findAgy()
             if (!agy) return noAgy()
+            const old = await tooOldToSignIn(agy)
+            if (old) return old
             if ((await probeSignedIn(agy)).ok) {
               return { url: "", instructions: "", method: "auto", callback: async () => signedInAs() }
             }
@@ -11557,6 +11640,8 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
           authorize: async () => {
             const agy = findAgy()
             if (!agy) return noAgy()
+            const old = await tooOldToSignIn(agy)
+            if (old) return old
             let account
             try {
               account = newHome()
