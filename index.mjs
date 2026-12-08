@@ -3695,11 +3695,16 @@ class Proc {
 
   // A conversation takes a warmed spare and opens its session on it.
   async adopt(convKey, opts) {
+    const toolsBefore = this.toolsSignature
     this.#assign(convKey, opts)
     this.spareKey = null
     this.lastUsed = Date.now()
     this.phases = {}
-    await this.#withStartTimeout(() => this.#openSession())
+    await this.#withStartTimeout(async () => {
+      // a spare's agy listed the empty catalog while it warmed: agy lists again
+      if (this.toolsSignature !== toolsBefore) await this.#announceTools()
+      await this.#openSession()
+    })
   }
 
   // A stateless request (statelessRequest) takes an idle agy that served
