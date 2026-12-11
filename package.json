@@ -1,6 +1,6 @@
 {
   "name": "@magpie-community/opencode-agy-cli-auth",
-  "version": "0.1.250-relay.1",
+  "version": "0.1.251-relay.1",
   "description": "Local fork of the agy-cli provider: runs agy in Gemini API-key mode against magpie's dianhungemini relay (agy is the client; Codex/Claude reach it through magpie's ACP bridge)",
   "type": "module",
   "main": "./opencode.mjs",
