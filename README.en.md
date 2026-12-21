@@ -57,6 +57,11 @@ folded on every turn). Message-reducing folds mid tool turn, rebase resumes
 across a fold, and back-to-back folds on consecutive turns (e.g. a client with
 a lower custom threshold) also start a new session instead of looping, while
 in-place tool-result clearing (#2205) still keeps the live session (0.1.260).
+A fold also opens a new session when the session is past 65,536 tokens and
+the transcript the client kept is under half of it, whatever window the
+client has: Pi at a 400k window compacted to 28,702 tokens and the kept
+session read 198,994 from the cache on the next answer, where Gemini 4
+Hydrogen's half is 491,520 (0.1.265, plugins#2699).
 
 ## What it is
 
@@ -147,6 +152,12 @@ MCP server. The control port listens on loopback only, with a token per process.
   1.5.19 or later and asks you to update if the handshake reports an older version.
 - The private `nc` applies only to the agy processes the plugin starts, but for
   those it stands in for every `nc` agy runs.
+- agy 1.6 starts the tool server once per process, at its first session, and
+  waits up to 15s for it. When it doesn't answer in time agy logs `Failed to
+  preload the ide-tools MCP server` and that agy never gets the client's tools.
+  On that line (or after `AGY_BRIDGE_TOOL_LIST_WAIT_MS`, 20s by default) the
+  plugin opens the session again in a new agy, up to two more times, before it
+  fails with 502 `tools_not_loaded` and says why.
 - Every client tool is listed with `_meta: {"antigravity/alwaysLoad": true}`.
   Without it agy loads larger tools on demand, out of the model's function
   list, and the model cannot reach them (#989).
@@ -180,7 +191,10 @@ MCP server. The control port listens on loopback only, with a token per process.
 - **Image input**: inline base64 PNG, JPEG, GIF and WebP. This needs agy 1.5.0 or
   newer, because the ACP server has to advertise image support. An image a tool
   returns (a screenshot from `read`) goes to agy as a prompt image too: over MCP,
-  agy would save it to a file the model can't open.
+  agy would save it to a file the model can't open. agy takes at most 30 MiB of
+  images (decoded) in one prompt, so a prompt carries the newest message's
+  images whole and, of the earlier ones, the newest three within 4 MiB, kept
+  under 80% of that; each older one is a line saying it was there (0.1.266).
 - **Video and audio input** (Gemini models): inline base64. agy's ACP prompt
   carries neither, so each is written to `attachments/<sha256>.<ext>` in the
   session's folder and the model is asked to read it with agy's own
@@ -293,7 +307,9 @@ MCP server. The control port listens on loopback only, with a token per process.
 - **Usage visibility**: Magpie shows the agy subscription usage windows. Each
   model's window (its pool's most used one) is what Magpie's routing weighs the
   account by for that model, so a routing group puts it by what it has left,
-  and a model whose pool is used up is passed over for the next member. agy's
+  and a model whose pool is used up is passed over for the next member. A
+  model agy lists that no pool names (Gemini 4 Neon) draws on the one pool
+  that lists its vendor's models (0.1.268). agy's
   `/usage` report names no plan; the plan is that of the tier agy acp names
   when it opens a session (g1-ultra-tier and g1-ultra-lite-tier are Google AI
   Ultra, g1-pro-tier is Google AI Pro, unless agy acp's name is that plan with a
@@ -708,6 +724,10 @@ without it. Paths, URLs, `/learn.`, `/Learn`, `` `/learn` `` and
   names an image agy can't decode (as "invalid image/jpeg payload"), that image
   is left out of every later prompt, with a note in its place: send the request
   again to go on without it, or send the image again saved as a PNG.
+  When it says "total inline media exceeds 30MB limit", the next request
+  attaches fewer earlier images: send it again to go on. When the message's own
+  images are over the limit, nothing can be left out: send fewer or smaller
+  images (such a request is refused before it is sent, naming the largest).
 - **Documents**: a text document (plain text, base64 text/JSON/XML) goes as
   its text, and a URL document goes as its URL, for the model to fetch with a
   tool. A PDF attached to the message: see PDF input above. A PDF read by a
