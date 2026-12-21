@@ -403,7 +403,11 @@ After installing, sign in from Magpie; no terminal needed.
    agy home of its own (under `~/.local/state/agy-bridge/accounts/`),
    and agy keeps its sign-in in a file there, leaving the account in the
    system keyring as it is. Each account has its own row and its own usage,
-   and is switched and rotated like any provider's accounts.
+   and is switched and rotated like any provider's accounts. On Magpie
+   hosts that support parallel sign-ins, by default up to eight "Add another Google
+   account" links can wait for a code at once. Each code or cancellation
+   applies only to its link. The shared keyring still takes one sign-in
+   at a time.
    agy itself holds one Google account. So that the account agy holds now
    keeps working after agy is signed in to another (in a terminal, say), the
    plugin keeps a copy of its sign-in, as agy stored it, in a home of its own
@@ -424,7 +428,13 @@ After installing, sign in from Magpie; no terminal needed.
    agy-cli's Import accounts from a file…, which takes that plugin's sign-in or
    agy's own token file. They are Antigravity's own Google sign-ins: each gets
    an agy home of its own and is added once agy signs in with it, and the
-   credential goes nowhere else.
+   credential goes nowhere else. File imports share a limit of four concurrent
+   account checks by default. Independent requests can run together, each
+   through its own proxy. For different proxies, send separate requests.
+   A batch sharing an email or refresh token with an active batch waits
+   until that batch finishes. Within a batch, duplicate refresh tokens are
+   removed, attempts for one email run in order and reuse the first success,
+   and results follow input order.
 2. Refer to models as `agy-cli/<model>`. When agy lists separate model IDs
    for different thinking levels, they are grouped here as variants of one model,
    and each request is mapped back to the matching agy ID.
@@ -588,6 +598,7 @@ The plugin gets these from magpie's own process, so set them before magpie start
 | `AGY_BRIDGE_IDLE_REUSE` | on | Set to `0` to start an agy for every new conversation instead of taking a quiet one |
 | `AGY_BRIDGE_OWED_CARRY` | on | What agy ran for a turn that none of its own responses counted (its client left first, or its agy stopped) is counted with the next response on the same account and model, which can be another conversation's or another gateway key's. Set to `0` if each request is billed on its own: that usage is then only logged, in the bridge's `model_usage` line, and counted with no response |
 | `AGY_BRIDGE_SPARE` | on | Keeps one spare agy per account, started but with no session and no request sent, so a new conversation skips agy's start; set to `0` to turn it off |
+| `AGY_BRIDGE_SHIM` | auto | On Windows agy reaches the bridge through an `nc.exe` this plugin builds; set to `cmd` to use `nc.cmd` and never build it, when an antivirus quarantines it as Netcat. One removed right after its build stops the build for 7 days by itself (noted in `%TEMP%\agy-bridge-ncheld`; delete it to try again at once) |
 | `AGY_BRIDGE_STATELESS_REUSE` | on | A request that is not streamed, has no tools and only one message (describing an image, writing a title) opens its session in an idle agy that answered one such request, skipping the seconds agy's first session takes; that earlier conversation replays its history if it goes on. The same tool-less opening sent again, streamed or not, opens a new session in its own idle agy. Set to `0` to turn it off |
 | `AGY_BRIDGE_PRECHECK_CANCEL` | on | Set to `0` to keep the turn running when a rate-limited safety pre-check falls back to the second review |
 | `AGY_BRIDGE_RESUME_TTL_MS` | 21600000 | How long a reclaimed session stays resumable (6 hours) |
@@ -608,6 +619,8 @@ The plugin gets these from magpie's own process, so set them before magpie start
 | `AGY_BRIDGE_STORED_SIGNIN` | unset | `skip` stops the plugin from reading agy's stored sign-in |
 | `AGY_BRIDGE_USAGE_RENEW` | off (follows UI switch) | Override the "Renew sign-in for background reads" switch: `1` forces on, `0` forces off |
 | `AGY_BRIDGE_MCP_TRACE` | unset | Writes MCP channel traffic to the given file; for debugging only |
+| `AGY_CLI_IMPORT_CONCURRENCY` | 4 | Concurrent account checks across all file imports in one plugin host. Set a positive integer in Magpie's environment before startup. Invalid values use the default. |
+| `AGY_CLI_OAUTH_CONCURRENCY` | 8 | Concurrent “Add another Google account” sign-ins in one plugin host. Set a positive integer before startup. Invalid values use the default. Shared-keyring sign-in remains exclusive. |
 | `AGY_CLI_DISABLE_AUTO_UPDATE` | `true` for the plugin's agy processes | agy's own variable. When you set it, agy gets your value; see "Requirements" |
 | `AGY_BRIDGE_PREFILL` | on | Set to `0` to restore the stock 400 reject for assistant prefill tails; see "Assistant prefill" |
 | `AGY_BRIDGE_PREFILL_CARRIER_NOTE` | English system note | The note line rendered before a prefill fragment (sent to the model) |

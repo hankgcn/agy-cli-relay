@@ -250,7 +250,9 @@ magpie plugin add @magpie-community/opencode-agy-cli-auth
    要再加一个 Google 账号，点 agy-cli 的 Add another account（或 Sign in），选「添加另一个
    Google 账号」。新账号有自己的 agy 主目录（`~/.local/state/agy-bridge/accounts/`
    下），它的登录保存在那个目录里的文件中，不动系统钥匙串里原来那个账号。每个账号单独一行，
-   用量分开显示，可以像其他 provider 的账号一样切换和轮换。
+   用量分开显示，可以像其他 provider 的账号一样切换和轮换。在支持并发登录的 Magpie 上，
+   默认最多可以同时发起 8 次「添加另一个 Google 账号」，分别提交授权码或取消。使用系统钥匙串的
+   登录仍然一次只能进行一个。
    这样的账号运行 agy 时 HOME 是它自己的主目录，但 mise、asdf、volta、rustup/cargo、pyenv、
    rbenv、nodenv 这些工具管理器的目录仍指向你真正的 home（或你设的 `XDG_*_HOME`）：用 mise
    等装的 agy、以及 agy 运行的这类工具照常找得到（0.1.233 起；之前会报
@@ -267,7 +269,10 @@ magpie plugin add @magpie-community/opencode-agy-cli-auth
    用过已退役的 Antigravity 插件（`antigravity`）的话，Magpie 的 Providers 页顶上会提示把那里的
    账号移过来，点 Move 即可；也可以在 agy-cli 的 Import accounts from a file… 里选那份登录记录
    或 agy 的令牌文件。它们本就是 Antigravity 自己的 Google 登录，每个账号放进自己的 agy 主目录，
-   由 agy 检查通过后才加入，凭据不会发到别处。
+   由 agy 检查通过后才加入，凭据不会发到别处。同一插件宿主内的文件导入请求共用验证名额，
+   默认最多同时验证 4 个账号。不同请求可并发执行，各用各自的代理。账号需要不同代理时，
+   请分开提交。若与正在处理的一批有相同邮箱或刷新令牌，新的一批会等它完成。每批按刷新令牌
+   去重，按输入顺序返回结果。同一邮箱按顺序验证，首次成功后复用该登录。
 2. 模型名写成 `agy-cli/<模型>`。agy 对同一模型不同思考等级给出的多个模型 ID，
    在这里会合并成一个模型的多个变体，请求时再映射回对应的 agy ID。
 3. 在客户端里选用这个模型即可。
@@ -378,6 +383,7 @@ macOS 上，以 LaunchDaemon 方式运行的 Magpie 不在你的登录会话里�
 | `AGY_BRIDGE_IDLE_REUSE` | 开启 | 设为 `0` 则每个新对话都另起 agy，不用空闲的 |
 | `AGY_BRIDGE_OWED_CARRY` | 开启 | 一轮里 agy 跑了、却没有算进这一轮任何一条回复的用量（客户端先走了，或者它的 agy 停了），会算到同一账号、同一模型的下一条回复上，那条回复可能属于另一个对话或另一个网关密钥。按请求单独计费时设为 `0`：这部分用量只写进日志（bridge 的 `model_usage` 行），不算到任何回复上 |
 | `AGY_BRIDGE_SPARE` | 开启 | 每个账号预先启动一个备用 agy（只启动、不建会话，不发任何请求），新对话直接用它，省掉 agy 的启动时间；设为 `0` 关闭 |
+| `AGY_BRIDGE_SHIM` | 自动 | Windows 上 agy 通过本插件自建的 `nc.exe` 连接桥接；杀毒软件把它当成 Netcat 隔离时，设为 `cmd` 改用 `nc.cmd`，不再构建 `nc.exe`。刚构建就被删掉时插件会自动停止构建 7 天（记在 `%TEMP%\agy-bridge-ncheld`，删掉它可立即重试） |
 | `AGY_BRIDGE_STATELESS_REUSE` | 开启 | 不流式、不带工具、只有一条消息的请求（识图、起标题），在已答完一个这类请求的空闲 agy 里新开会话，省掉 agy 首次建会话的几秒；那条旧对话再有下一轮时重放历史。同一个不带工具的开头再次发来（流式或不流式），在它自己空闲的 agy 里新开会话。设为 `0` 关闭 |
 | `AGY_BRIDGE_PRECHECK_CANCEL` | 开启 | 设为 `0` 时，安全初筛限流并改交复审后，本轮继续运行 |
 | `AGY_BRIDGE_RESUME_TTL_MS` | 21600000 | 回收后的会话可续接的时长（6 小时） |
@@ -398,6 +404,8 @@ macOS 上，以 LaunchDaemon 方式运行的 Magpie 不在你的登录会话里�
 | `AGY_BRIDGE_STORED_SIGNIN` | 未设置 | 设为 `skip` 时插件不读 agy 存的登录 |
 | `AGY_BRIDGE_USAGE_RENEW` | 关闭（跟随 UI 开关） | 覆盖「后台读取时续期登录」开关：`1` 强制开启、`0` 强制关闭 |
 | `AGY_BRIDGE_MCP_TRACE` | 未设置 | 把 MCP 通道流量写入指定文件，仅用于排查 |
+| `AGY_CLI_IMPORT_CONCURRENCY` | 4 | 同一插件宿主内所有文件导入请求共用的账号验证并发上限。启动 Magpie 前设置为正整数，无效值使用默认值。 |
+| `AGY_CLI_OAUTH_CONCURRENCY` | 8 | 同一插件宿主内「添加另一个 Google 账号」的并发上限。启动 Magpie 前设置为正整数，无效值使用默认值。共用系统钥匙串的登录仍一次只能进行一个。 |
 | `AGY_CLI_DISABLE_AUTO_UPDATE` | 插件启动的 agy 设为 `true` | agy 自己的变量。你设置了就原样传给 agy，见「环境要求」 |
 | `AGY_BRIDGE_PREFILL` | 开启 | 设为 `0` 恢复对 assistant 预填尾巴的原生 400 拒绝，见「助手预填」 |
 | `AGY_BRIDGE_PREFILL_CARRIER_NOTE` | 英文系统提示行 | 预填片段渲染时的提示行文本（发给模型） |

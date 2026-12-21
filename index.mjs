@@ -1252,7 +1252,7 @@ function parseAgyModels(stdout) {
 // other is the user's refresh): the user just added the account.
 const OFFERED_SIGNIN_WAIT_MS = 3_000
 
-async function probeSignedIn(agy) {
+async function probeSignedIn(agy, signal) {
   // no sign-in stored, or one agy failed with: `agy models` would start
   // agy's own Google sign-in (on Windows, a browser no shim stops), so the
   // caller goes on to magpie's own sign-in link instead
@@ -1265,7 +1265,8 @@ async function probeSignedIn(agy) {
     storeListedCatalog(agy, list, Date.now())
     return { ok: true }
   }
-  const probe = await execOnce(agy, await modelsArgs(agy), { timeoutMs: 15_000 })
+  const probe = await execOnce(agy, await modelsArgs(agy), { timeoutMs: 15_000, signal })
+  signal?.throwIfAborted()
   const listed = !probe.err && !probe.timedOut && probe.code === 0 &&
     probe.stdout.split("\n").some(line => /^\S+\s+\S/.test(line.trim()))
   if (listed) {
@@ -3202,6 +3203,34 @@ const NC_BUILD_RETRY_MS = 5 * 60 * 1000
 // the error of a session whose agy then never listed the client's tools.
 let ncBuildFailure = ""
 let ncBuildFailedAt = 0
+// An antivirus that takes nc.exe for Netcat (an unsigned exe of that name
+// in the temp folder that opens local connections; Avira's TR/W64.Malware
+// on a corporate Windows) removes it as soon as it is built, or as soon as
+// agy runs it. Each new session then built it again, and each build was
+// another quarantine and EDR alert, while the agy started with the emptied
+// dir in its PATH listed none of the client's tools (plugins#2805). One that
+// this host built and that is gone within NC_VANISH_MS (a week's sweep
+// takes only an unused one) holds the build off for NC_HELD_MS, on every
+// host of this user: sessions use nc.cmd, which agy 1.6 runs.
+// AGY_BRIDGE_SHIM=cmd never builds it, for a computer whose antivirus
+// would quarantine even the first.
+const WINDOWS_NC_HELD_FILE = "agy-bridge-ncheld"
+const NC_VANISH_MS = 60 * 60 * 1000
+const NC_HELD_MS = 7 * 24 * 60 * 60 * 1000
+const ncBuiltAt = new Map()
+
+// When the hold a quarantined nc.exe put on its build ends, 0 when none
+// holds it.
+async function ncHeldUntil(tmp) {
+  const at = Number(await fs.promises.readFile(path.join(tmp, WINDOWS_NC_HELD_FILE), "utf8").catch(() => ""))
+  const now = Date.now()
+  return Number.isFinite(at) && at > 0 && at <= now && now - at < NC_HELD_MS ? at + NC_HELD_MS : 0
+}
+
+async function holdNcBuild(tmp, how) {
+  await fs.promises.writeFile(path.join(tmp, WINDOWS_NC_HELD_FILE), String(Date.now())).catch(() => {})
+  ncBuildFailure = `nc.exe was removed ${how} it was built, as an antivirus quarantine does, so it isn't built again before ${new Date(Date.now() + NC_HELD_MS).toISOString().slice(0, 10)}`
+}
 // Each nc dir names the runtime that built it, so a build for a newer
 // mcp-server.mjs drops the same runtime's older ones at once: each holds a
 // whole Bun runtime (~115MB), and a week of plugin updates piles them up
@@ -3222,6 +3251,10 @@ async function isFileWithBytes(file) {
 }
 
 async function windowsNcDir() {
+  if (process.env.AGY_BRIDGE_SHIM === "cmd") {
+    ncBuildFailure = "AGY_BRIDGE_SHIM=cmd turns it off"
+    return null
+  }
   if (!windowsNcBuild(process.execPath, MCP_SERVER_PATH, "nc.exe")) {
     ncBuildFailure = `${path.win32.basename(String(process.execPath || ""))} is not Bun, which builds it`
     return null
@@ -3238,6 +3271,16 @@ async function windowsNcDir() {
     const now = new Date()
     await fs.promises.utimes(exe, now, now).catch(() => {})
     return dir
+  }
+  const heldUntil = await ncHeldUntil(tmp)
+  if (heldUntil) {
+    ncBuildFailure = `nc.exe was removed right after it was built, as an antivirus quarantine does, so it isn't built again before ${new Date(heldUntil).toISOString().slice(0, 10)}`
+    return null
+  }
+  const built = ncBuiltAt.get(dir)
+  if (built !== undefined && Date.now() - built < NC_VANISH_MS) {
+    await holdNcBuild(tmp, "soon after")
+    return null
   }
   const build = await fs.promises.mkdtemp(path.join(tmp, WINDOWS_NC_BUILD_PREFIX))
   let copy = null
@@ -3275,10 +3318,16 @@ async function windowsNcDir() {
       // Another host built it at the same time; theirs is as good.
       if (!await isFileWithBytes(exe)) throw error
     }
+    ncBuiltAt.set(dir, Date.now())
+    if (!await isFileWithBytes(exe)) {
+      await holdNcBuild(tmp, "as soon as")
+      return null
+    }
   } finally {
     fs.promises.rm(build, { recursive: true, force: true }).catch(() => {})
     if (copy && copy !== build) fs.promises.rm(copy, { recursive: true, force: true }).catch(() => {})
   }
+  fs.promises.rm(path.join(tmp, WINDOWS_NC_HELD_FILE), { force: true }).catch(() => {})
   sweepWindowsNcDirs(tmp, path.basename(dir), runtimeKey).catch(() => {})
   if (copyBase && copyBase !== tmp) sweepWindowsNcDirs(copyBase, path.basename(dir), runtimeKey).catch(() => {})
   return dir
@@ -13964,95 +14013,203 @@ async function signedInAs(homeId = "") {
   return { type: "success", key: homeId ? `agy:${homeId}` : "agy", ...(Object.keys(metadata).length ? { metadata } : {}) }
 }
 
+function concurrency(value, fallback) {
+  const n = Number(value)
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback
+}
+
+const MAX_ADD_LOGINS = concurrency(process.env.AGY_CLI_OAUTH_CONCURRENCY, 8)
+const IMPORT_WORKERS = concurrency(process.env.AGY_CLI_IMPORT_CONCURRENCY, 4)
+const importSlots = fetchSlots(IMPORT_WORKERS)
+
+// A token file can exist before agy has verified it. An import must not
+// reuse a home that a sign-in or another batch can still discard.
+const signingInHomes = new Set()
+const importingHomes = new Set()
+
 // googleSignIn runs agy's own Google sign-in: its link, then the code the
-// page shows. account ({ id, home }) is a new account's own home: agy
-// signs in there, and the home goes again when the sign-in fails.
-async function googleSignIn(agy, account = null) {
+// page shows. A new account keeps its own home only after verification.
+async function googleSignIn(agy, account = null, signal) {
   const home = account?.home ?? null
-  const fail = (error) => {
-    if (account) dropHome(home)
-    return { type: "failed", error }
+  if (home) signingInHomes.add(home)
+  const discard = () => {
+    if (signingInHomes.delete(home)) dropHome(home)
   }
-  const login = await inAccount(home, () => startLogin(agy))
-  if (login.error) return fail(login.error)
+  const login = await inAccount(home, () => startLogin(agy, { signal, abandon: discard }))
+  if (login.error) {
+    discard()
+    return { type: "failed", error: login.error }
+  }
+  let taken = false
   return {
     url: login.url,
     instructions: "",
     method: "code",
+    cancel() {
+      if (taken) return
+      taken = true
+      login.cancel()
+      discard()
+    },
     callback: (code, opts = {}) => inAccount(home, async () => {
-      const done = await login.finish(code, { signal: opts.signal })
-      if (done.error) return fail(done.error)
-      // agy stored a new sign-in: read it again, and let what
-      // failed with the old one run again
-      forgetStoredSignIn({ dead: true })
-      // A new account: what agy offered the last one, or refused
-      // before the sign-in, is asked again.
-      forgetOffered()
-      const probe = await probeSignedIn(agy)
-      if (!probe.ok) return fail(`agy signed in, but ${probe.why}`)
-      return signedInAs(account?.id ?? "")
+      if (taken) return { type: "failed", error: "this sign-in is over" }
+      taken = true
+      try {
+        const done = await login.finish(code, { signal: opts.signal })
+        if (done.error) return { type: "failed", error: done.error }
+        forgetStoredSignIn({ dead: true })
+        forgetOffered()
+        const probe = await probeSignedIn(agy, opts.signal)
+        if (!probe.ok) return { type: "failed", error: `agy signed in, but ${probe.why}` }
+        const result = await signedInAs(account?.id ?? "")
+        opts.signal?.throwIfAborted()
+        if (result.type === "success") signingInHomes.delete(home)
+        return result
+      } finally {
+        discard()
+      }
     }),
   }
 }
 
-// homeOfEmail is the id of the account home already signed in to email
-// ("" for agy's own sign-in), or null when none is.
-async function homeOfEmail(email) {
-  const want = email.toLowerCase()
-  if ((await storedEmail({ home: null })).toLowerCase() === want) return ""
+// Snapshot existing homes once, before any worker creates a token file.
+// Prefer agy's own sign-in ("") to its copies, as for a single import.
+async function homesByEmail() {
+  const known = new Map()
+  const own = await storedEmail({ home: null })
+  if (own) known.set(own.toLowerCase(), "")
   let ids = []
   try { ids = fs.readdirSync(accountsDir()) } catch {}
   for (const id of ids) {
-    // a kept account of agy's own (keptHome) is that account, not another
     if (isKeptId(id)) continue
     const home = homeOf(id)
-    if (home && (await storedEmail({ home })).toLowerCase() === want) return id
+    if (!home || signingInHomes.has(home) || importingHomes.has(home)) continue
+    const email = (await storedEmail({ home })).toLowerCase()
+    if (email && !known.has(email)) known.set(email, id)
   }
-  return null
+  return known
 }
 
-// importSignIns brings in the accounts the texts hold (import.mjs): each
-// one an account home of its own, whose token file is the sign-in, kept
-// once agy lists the account's models with it. An account signed in here
-// already is left as it is and named again, so it isn't added twice.
-async function importSignIns(texts) {
+// Reserve overlapping identities together, before taking a worker slot.
+// A canceled batch can remove even its successful homes until it returns.
+// Wait in the caller's own async context so its proxy follows the probe.
+const importing = new Map()
+
+async function reserveImports(accounts, signal) {
+  const keys = new Set()
+  for (const a of accounts) {
+    if (a.email) keys.add("email:" + a.email.toLowerCase())
+    keys.add("token:" + createHash("sha256").update(a.refresh).digest("hex"))
+  }
+  for (;;) {
+    signal?.throwIfAborted()
+    const busy = [...keys].find(key => importing.has(key))
+    if (!busy) break
+    const waiting = importing.get(busy)
+    await new Promise((resolve, reject) => {
+      const resume = () => {
+        signal?.removeEventListener("abort", abort)
+        resolve()
+      }
+      const abort = () => {
+        waiting.delete(resume)
+        reject(signal.reason)
+      }
+      waiting.add(resume)
+      signal?.addEventListener("abort", abort, { once: true })
+    })
+  }
+  const waiting = new Set()
+  for (const key of keys) importing.set(key, waiting)
+  return () => {
+    for (const key of keys) importing.delete(key)
+    for (const resume of waiting) resume()
+  }
+}
+
+async function importSignIns(texts, signal) {
   const accounts = importedAccounts(texts)
   if (!accounts.length) return { type: "failed", error: "no Antigravity sign-in in it: take the retired Antigravity plugin's sign-in or agy's token file" }
   const agy = findAgy()
   if (!agy) return noAgy()
+
+  const release = await reserveImports(accounts, signal)
+  const added = []
+  try {
+    return await verifyImports(agy, accounts, added, signal)
+  } finally {
+    for (const home of added) {
+      if (signal?.aborted) dropHome(home)
+      importingHomes.delete(home)
+    }
+    release()
+  }
+}
+
+async function verifyImports(agy, accounts, added, signal) {
+  // Keep attempts for the same email in order. A failed attempt lets the
+  // next try its own token. Records without an email are independent.
+  const groups = new Map()
+  for (const [i, a] of accounts.entries()) {
+    const key = a.email.toLowerCase() || i
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(i)
+  }
+  const known = accounts.some(a => a.email) ? await importSlots.run(homesByEmail, signal) : new Map()
   const out = []
-  for (const a of accounts) {
-    const failed = (error) => ({ type: "failed", error, ...(a.email ? { accountId: a.email } : {}) })
-    if (a.email) {
-      const had = await homeOfEmail(a.email)
-      if (had !== null) {
-        out.push(await inAccount(homeOf(had), () => signedInAs(had)))
-        continue
+  const work = groups.entries()
+  async function worker() {
+    for (const [key, indices] of work) {
+      for (const i of indices) {
+        if (signal?.aborted) return
+        const a = accounts[i]
+        const had = known.get(key)
+        try {
+          out[i] = await importSlots.run(() => had === undefined
+            ? importAccount(agy, a, added, signal)
+            : inAccount(homeOf(had), () => signedInAs(had)), signal)
+        } catch {
+          out[i] = { type: "failed", error: "couldn't verify the account" }
+        }
+        if (out[i].type === "failed") {
+          if (a.email) out[i].accountId = a.email
+        } else if (had === undefined) {
+          known.set(key, out[i].metadata.agyHome)
+        }
       }
     }
-    let account
-    try {
-      account = newHome()
-      const file = tokenFile(account.home)
-      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
-      fs.writeFileSync(file, tokenFileText(a), { mode: 0o600 })
-    } catch (error) {
-      if (account) dropHome(account.home)
-      out.push(failed(`couldn't make a folder for the account: ${error.message}`))
-      continue
-    }
-    out.push(await inAccount(account.home, async () => {
+  }
+  await Promise.all(Array.from({ length: Math.min(IMPORT_WORKERS, groups.size) }, worker))
+  signal?.throwIfAborted()
+  return out
+}
+
+async function importAccount(agy, a, added, signal) {
+  let account
+  try {
+    account = newHome()
+    importingHomes.add(account.home)
+    added.push(account.home)
+    const file = tokenFile(account.home)
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(file, tokenFileText(a), { mode: 0o600 })
+  } catch (error) {
+    if (account) dropHome(account.home)
+    return { type: "failed", error: `couldn't make a folder for the account: ${error.message}` }
+  }
+  let result
+  try {
+    result = await inAccount(account.home, async () => {
       forgetStoredSignIn()
       forgetOffered()
-      const probe = await probeSignedIn(agy)
-      if (!probe.ok) {
-        dropHome(account.home)
-        return failed(probe.launchFailed ? probe.why : `agy couldn't sign in with it: ${probe.why}`)
-      }
+      const probe = await probeSignedIn(agy, signal)
+      if (!probe.ok) return { type: "failed", error: probe.launchFailed ? probe.why : `agy couldn't sign in with it: ${probe.why}` }
       return signedInAs(account.id)
-    }))
+    })
+    return result
+  } finally {
+    if (result?.type !== "success") dropHome(account.home)
   }
-  return out
 }
 
 // ownOfAuth is where the account a saved sign-in is runs (ownChoice),
@@ -14421,7 +14578,7 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
       // retired Antigravity plugin's sign-ins, which magpie's Move hands over
       importFrom: IMPORT_FROM.en,
       importFroms: IMPORT_FROM.froms,
-      import: (texts) => importSignIns(Array.isArray(texts) ? texts : [texts]),
+      import: (texts, { signal } = {}) => importSignIns(texts, signal),
       methods: [
         {
           // agy-cli-relay: one account per relay. Magpie asks these two
@@ -14472,15 +14629,15 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
           type: "oauth",
           label: "Sign in with Google",
           labels: { zh: "使用 Google 登录", "zh-TW": "使用 Google 登入", ja: "Google でサインイン" },
-          authorize: async () => {
+          authorize: async (_inputs, { signal } = {}) => {
             const agy = findAgy()
             if (!agy) return noAgy()
             const old = await tooOldToSignIn(agy)
             if (old) return old
-            if ((await probeSignedIn(agy)).ok) {
+            if ((await probeSignedIn(agy, signal)).ok) {
               return { url: "", instructions: "", method: "auto", callback: async () => signedInAs() }
             }
-            return googleSignIn(agy)
+            return googleSignIn(agy, null, signal)
           },
         },
         {
@@ -14490,20 +14647,25 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
           // way, signed in already, ends at once with nothing changed:
           // Archivemylife on X, "Sign in again" did nothing).
           type: "oauth",
+          parallel: true,
           label: "Add another Google account",
           labels: { zh: "添加另一个 Google 账号", "zh-TW": "新增另一個 Google 帳號", ja: "別の Google アカウントを追加" },
-          authorize: async () => {
+          authorize: async (_inputs, { signal } = {}) => {
             const agy = findAgy()
             if (!agy) return noAgy()
             const old = await tooOldToSignIn(agy)
             if (old) return old
+            // Each link keeps an agy process waiting for its code.
+            if (signingInHomes.size >= MAX_ADD_LOGINS) {
+              return { type: "failed", error: `Already signing in to ${MAX_ADD_LOGINS} accounts. Finish or cancel one first.` }
+            }
             let account
             try {
               account = newHome()
             } catch (error) {
               return { type: "failed", error: `couldn't make a folder for the account: ${error.message}` }
             }
-            return googleSignIn(agy, account)
+            return googleSignIn(agy, account, signal)
           },
         },
       ],
